@@ -6,11 +6,21 @@ import seed from "../../../seed.json";
 import type { Data } from "../../model";
 const {
   ADMIN_PASSWORD: password,
-  SUPABASE_URL: url,
-  SUPABASE_SERVICE_ROLE_KEY: key,
+  SUPABASE_URL: rawUrl,
+  SUPABASE_SERVICE_ROLE_KEY: rawKey,
 } = process.env;
+const clean = (value?: string) =>
+  (value || "")
+    .trim()
+    .replace(/^(['"])(.*)\1$/, "$2")
+    .trim();
+const key = clean(rawKey);
+const url = clean(rawUrl).replace(/\/rest\/v1\/?$/i, "");
+const validUrl =
+  /^https:\/\/[a-z0-9.-]+\/?$/i.test(url) ||
+  /^http:\/\/(localhost|127\.0\.1):\d+\/?$/.test(url);
 const db =
-  url && key
+  validUrl && key
     ? createClient(url, key, { auth: { persistSession: false } })
     : null;
 const token = (exp: string) =>
@@ -40,7 +50,13 @@ async function request(req: NextRequest) {
     return res;
   }
   if (!db && (url || key || process.env.VERCEL))
-    fail("Complete Supabase configuration.");
+    fail(
+      !url
+        ? "BKD-URL-MISSING"
+        : !validUrl
+          ? "BKD-URL-FORMAT"
+          : "BKD-KEY-MISSING",
+    );
   const file = "local.json";
   const data: Data = db
     ? { products: [], categories: [], orders: [], admin }
@@ -51,12 +67,35 @@ async function request(req: NextRequest) {
     for (const table of ["categories", "products", "orders"] as const) {
       if (table === "orders" && !admin) continue;
       for (let start = 0; ; start += 500) {
-        const { data: rows, error } = await db
+        const {
+          data: rows,
+          error,
+          status,
+        } = await db
           .from(table)
           .select()
           .order("id")
           .range(start, start + 499);
-        if (error) fail("Check Supabase schema and credentials");
+        if (error) {
+          const code = /^(PGRST[0-9]{3}|[0-9]{2}[A-Z0-9]{3})$/.test(error.code)
+            ? error.code
+            : "UNKNOWN";
+          const reason =
+            code === "42501"
+              ? "PERMISSION"
+              : status === 401
+                ? "AUTH"
+                : status === 403
+                  ? "FORBIDDEN"
+                  : status === 404
+                    ? "NOT-FOUND"
+                    : status === 0
+                      ? "NETWORK"
+                      : "QUERY";
+          const diagnostic = ["BKD", table, status, reason, code].join("-");
+          console.error(diagnostic);
+          fail("Store unavailable. " + diagnostic);
+        }
         data[table].push(...(rows as never[]));
         if (rows.length < 500) break;
       }
